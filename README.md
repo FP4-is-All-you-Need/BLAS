@@ -1,6 +1,6 @@
-# AWE FP4 BLAS
+# AWE BLAS
 
-Exact integer matrix products on FP4 Tensor Cores, and BLAS routines built on them.
+Exact integer matrix products on FP4 Tensor Cores, MXFP6 Matrix Cores, and BLAS routines built on them.
 
 > [!WARNING]
 > The public API was tested on B300 and B200, and known failures remain. See the [GPU test results](Docs/validation.md#results-and-known-failures).
