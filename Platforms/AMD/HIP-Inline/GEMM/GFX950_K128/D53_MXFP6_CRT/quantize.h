@@ -101,6 +101,40 @@ AWE_MXFP6_HD inline Residue residue_runtime(const Prepared &q, uint32_t p) {
     return {result, true};
 }
 
+// Base-2^18 digits of 2^53 + q with q = prepare(raw, shift) (same rounding to nearest, ties to
+// even). False when raw is not finite or |q| >= 2^53, which the row or column shift excludes.
+AWE_MXFP6_HD_INLINE bool digits53(uint64_t raw, int shift, uint32_t (&d)[3]) {
+    constexpr int L = 53;
+    const unsigned encoded = unsigned(raw >> 52) & 2047;
+    uint64_t m = raw & 0x000fffffffffffffull;
+    if (encoded) {
+        m |= uint64_t(1) << 52;
+    }
+    const int h = (encoded ? int(encoded) - 1075 : -1074) + shift;
+    bool ok = encoded != 2047;
+    unsigned __int128 q;
+    if (h >= 0) {
+        ok &= h <= L || m == 0;
+        q = (unsigned __int128)m << (h <= L ? h : 0);
+    } else {
+        const unsigned distance = unsigned(-h);
+        uint64_t integer = 0;
+        if (distance < 64) {
+            integer = m >> distance;
+            const uint64_t rem = m & ((uint64_t(1) << distance) - 1),
+                           half = uint64_t(1) << (distance - 1);
+            integer += rem > half || (rem == half && (integer & 1));
+        }
+        q = integer;
+    }
+    ok &= (q >> L) == 0;
+    const unsigned __int128 x = ((unsigned __int128)1 << L) + ((raw >> 63) ? -q : q);
+    d[0] = uint32_t(x) & 0x3ffff;
+    d[1] = uint32_t(x >> 18) & 0x3ffff;
+    d[2] = uint32_t(x >> 36) & 0x3ffff;
+    return ok;
+}
+
 #if defined(__HIPCC__)
 AWE_MXFP6_HD inline uint64_t raw_binary64(double value) {
 #if defined(__HIP_DEVICE_COMPILE__)

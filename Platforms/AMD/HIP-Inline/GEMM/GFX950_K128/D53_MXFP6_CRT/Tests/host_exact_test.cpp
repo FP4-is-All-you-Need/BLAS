@@ -4,7 +4,8 @@
 //   3. the line shift (crt::shift_of) for normal, subnormal and zero maxima;
 //   4. small shapes end to end on the host: quantize -> residues -> integer products per segment ->
 //      residue update -> CRT -> binary64, compared bit for bit with the exact dot of the quantized
-//      inputs. The device kernels use the same quantization, CRT and rounding (quantize.h, crt.h).
+//      inputs. The device kernels use the same quantization, CRT and rounding (quantize.h, crt.h);
+//      the residue update follows the FP32 steps of the product kernel (AITER/generate.py).
 #include "../crt.h"
 #include "../layout.h"
 #include "../quantize.h"
@@ -66,7 +67,12 @@ static void test_table() {
         expected_first += f.count;
     }
     check(expected_first == table::product_count, "forms cover the products");
-    check(packed_lut::build().size() == packed_lut::word_count(), "packed LUT size");
+    uint64_t offset = 0;
+    for (unsigned pi = 0; pi < table::product_count; ++pi) {
+        check(plane_offset(pi) == offset, "planes of one side follow each other");
+        offset += uint64_t(8192 / caps[pi]) * plane_bytes(caps[pi]);
+    }
+    check(side_plane_bytes == offset, "size of the planes of one side");
 }
 
 static void test_plane_identity() {
@@ -92,43 +98,77 @@ static void test_plane_identity() {
     }
 }
 
+// One record of the product kernel's epilogue in FP32 (AITER/generate.py, epilogue): the
+// accumulator acc (an exact integer) is reduced with the multiplier m. Not last: the centred
+// residue that the next record starts from. Last: the stored residue in [0, p].
+static float kernel_reduce(float acc, unsigned p, unsigned m, bool last) {
+    const float neg_p = -float(p), inv = 1.0f / float(p);
+    const float y = std::fma(std::nearbyint(inv * acc), neg_p, acc);
+    const float z = float(m) * y;
+    const float t = inv * z;
+    return std::fma(last ? std::floor(t) : std::nearbyint(t), neg_p, z);
+}
+
 // Host model of the device pipeline for one output element.
-static double host_output(const host::Fixture &f, int r, int c, const std::vector<unsigned> &caps) {
+static double host_output(const host::Fixture &f, int r, int c,
+                          const std::vector<ProductRecord> &records) {
     std::vector<uint16_t> residues(table::form_count);
-    for (unsigned fi = 0; fi < table::form_count; ++fi) {
-        const auto form = table::host_forms[fi];
-        uint64_t residue = 0;
-        for (unsigned pi = form.first; pi < form.first + form.count; ++pi) {
-            const auto p = table::host_products[pi];
-            const unsigned cap = caps[pi];
-            for (int k0 = 0; k0 < f.k; k0 += int(cap)) {
-                int64_t acc = 0;
-                for (int t = k0; t < std::min(f.k, k0 + int(cap)); ++t) {
-                    const Prepared qa = prepare(raw_binary64(f.a[size_t(t) * f.m + r]), f.sa[r]);
-                    const Prepared qb = prepare(raw_binary64(f.b[size_t(c) * f.k + t]), f.sb[c]);
-                    check(qa.valid && qb.valid, "quantization of a finite input");
-                    // The kernels use residue<P> with P fixed per form; the runtime form is the same arithmetic.
-                    const uint32_t ra = residue_runtime(qa, form.p).residue,
-                                   rb = residue_runtime(qb, form.p).residue;
-                    acc += int64_t(decode(table::host_lut[p.lut_a + ra])) *
-                           decode(table::host_lut[p.lut_b + rb]);
-                }
-                check(acc < (int64_t(1) << 24) && acc > -(int64_t(1) << 24),
-                      "segment accumulator below 2^24");
-                int64_t rem = acc % int64_t(form.p);
-                if (rem < 0) {
-                    rem += form.p;
-                }
-                residue = (residue + uint64_t(p.weight % form.p) * uint64_t(rem)) % form.p;
-            }
+    float acc = 0;
+    for (const ProductRecord &x : records) {
+        const auto p = table::host_products[x.product];
+        const unsigned cap = segment_cap(x.product);
+        const int k0 = int(x.segment * cap);
+        int64_t sum = 0;
+        for (int t = k0; t < std::min(f.k, k0 + int(cap)); ++t) {
+            const Prepared qa = prepare(raw_binary64(f.a[size_t(t) * f.m + r]), f.sa[r]);
+            const Prepared qb = prepare(raw_binary64(f.b[size_t(c) * f.k + t]), f.sb[c]);
+            check(qa.valid && qb.valid, "quantization of a finite input");
+            // The kernels use residue<P> with P fixed per form; the runtime form is the same
+            // arithmetic.
+            const uint32_t ra = residue_runtime(qa, x.p).residue,
+                           rb = residue_runtime(qb, x.p).residue;
+            sum += int64_t(decode(table::host_lut[p.lut_a + ra])) *
+                   decode(table::host_lut[p.lut_b + rb]);
         }
-        residues[fi] = uint16_t(residue);
+        // The carried residue plus the segment sum must stay an exact FP32 integer.
+        const int64_t total = (x.first ? 0 : int64_t(acc)) + sum;
+        check(total < (int64_t(1) << 24) && total > -(int64_t(1) << 24),
+              "accumulator below 2^24");
+        acc = kernel_reduce(float(total), x.p, x.multiplier, x.last_in_form);
+        if (x.last_in_form) {
+            check(acc >= 0 && acc <= float(x.p), "stored residue in [0, p]");
+            crt::store_residue(residues.data(), x.form, 0, 1, uint32_t(acc));
+        }
     }
     return crt::reconstruct_element(residues.data(), 0, 1, -f.sa[r] - f.sb[c]);
 }
 
+// The FP32 residue update of the kernel: every multiplier chain of a modulus ends with
+// sum_e w_e P_e mod p, for random segment sums P_e.
+static void test_carry_chain() {
+    const auto records = product_records();
+    std::mt19937_64 rng(11);
+    for (int trial = 0; trial < 2000; ++trial) {
+        float acc = 0;
+        int64_t expected = 0;
+        for (const ProductRecord &x : records) {
+            const int64_t bound = (int64_t(1) << 24) - 1 - x.p;
+            const int64_t sum = int64_t(rng() % uint64_t(2 * bound + 1)) - bound;
+            expected = x.first ? 0 : expected;
+            expected = (expected + int64_t(x.weight) * (sum % int64_t(x.p))) % int64_t(x.p);
+            acc = kernel_reduce(float((x.first ? 0 : int64_t(acc)) + sum), x.p, x.multiplier,
+                                x.last_in_form);
+            if (x.last_in_form) {
+                const int64_t want = (expected + x.p) % x.p;
+                check(acc >= 0 && acc <= float(x.p) && int64_t(acc) % x.p == want,
+                      "carried residue chain of a modulus");
+            }
+        }
+    }
+}
+
 static void test_small_shapes() {
-    const auto caps = segment_caps();
+    const auto records = product_records();
     struct Case {
         int m, n, k;
         const char *distribution;
@@ -149,12 +189,33 @@ static void test_small_shapes() {
         size_t mismatches = 0;
         for (const auto &s : refs) {
             const int r = int(s.index % f.m), c = int(s.index / f.m);
-            const double got = host_output(f, r, c, caps);
+            const double got = host_output(f, r, c, records);
             mismatches += host::bits(got) != host::bits(s.quantized);
         }
         std::printf("%s %dx%dx%d: %zu outputs, %zu mismatches against the exact quantized dot\n",
                     cs.distribution, cs.m, cs.n, cs.k, refs.size(), mismatches);
         check(mismatches == 0, "small-shape exact reconstruction");
+    }
+}
+
+// The encoder's digits of 2^53 + q (digits53) must give the integer of prepare() for every
+// input that the row or column shift admits (|q| < 2^53), and reject the others.
+static void test_digits() {
+    std::mt19937_64 rng(5);
+    for (int i = 0; i < 20000; ++i) {
+        const uint64_t raw = rng();
+        const int shift = int(rng() % 160) - 80 + 1075 - int((raw >> 52) & 2047);
+        const Prepared q = prepare(raw, shift);
+        uint32_t d[3];
+        const bool ok = digits53(raw, shift, d);
+        const uint64_t mag = (uint64_t(q.words[1]) << 32) | q.words[0];
+        const bool fits = q.valid && !q.words[2] && !(mag >> 53);
+        check(ok == fits, "digits53 accepts exactly the 53-bit integers");
+        if (ok && fits) {
+            const uint64_t x = d[0] | (uint64_t(d[1]) << 18) | (uint64_t(d[2]) << 36);
+            const uint64_t want = (uint64_t(1) << 53) + (q.negative ? -mag : mag);
+            check(x == want, "digits53 equals 2^53 + prepare()");
+        }
     }
 }
 
@@ -199,6 +260,8 @@ int main() {
     test_table();
     test_plane_identity();
     test_residue_forms();
+    test_digits();
+    test_carry_chain();
     test_shifts();
     test_small_shapes();
     if (failures) {

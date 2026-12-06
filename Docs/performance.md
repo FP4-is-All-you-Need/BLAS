@@ -64,7 +64,7 @@ dataset was not regenerated during release preparation.
 The [MI350X measurement and accuracy checks](../Platforms/AMD/README.md#measured-result) use
 8192³, uniform 53-bit inputs and one MI350X with ROCm 7.2.0. The e2e timer covers the call from device-resident FP64
 inputs to synchronized FP64 output. With 2 s between calls, the medians
-were 18.10 ms for AWE, 20.64 ms for rocBLAS 5.2.0 DGEMM and 12.12 ms for GEMMul8 INT8
+were 14.87 ms for AWE, 20.70 ms for rocBLAS 5.2.0 DGEMM and 12.18 ms for GEMMul8 INT8
 (commit 5f3fae8, 15 moduli, fast mode). Each median uses both method orders in the same session.
 
 The separate [FP32-output MXFP6 throughput figure](../Figures/amd-mi350x-mxfp6-gemm.png) uses AITER commit 22c7cb4, Composable Kernel commit 1439bc4

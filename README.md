@@ -91,7 +91,7 @@ More: [conditions and accuracy](Docs/performance.md#measurement-figures-and-cond
 The MI350X runs MXFP6 at the same rate as MXFP4 ([9.2 PFLOP/s each](https://www.amd.com/en/products/accelerators/instinct/mi350/mi350x.html)),
 so its 8192³ DGEMM engine multiplies FP6 (E2M3) values instead of FP4 ones.
 
-<a href="Platforms/AMD/README.md"><img src="Figures/amd-mi350x-dgemm-times.png" alt="MI350X DGEMM e2e times from device-resident FP64 inputs to synchronized FP64 output at 8192 cubed. AWE MXFP6 took 18.10 ms (shift 0.27, encode 4.00, MXFP6 products and residue updates 12.48, CRT and synchronization 1.35 ms). rocBLAS took 20.64 ms. GEMMul8 INT8 took 12.12 ms. Sampled ULP errors (p95, maximum) were AWE MXFP6 (0, 0), rocBLAS (151, 214,787), GEMMul8 INT8 (0, 0)." width="700"></a>
+<a href="Platforms/AMD/README.md"><img src="Figures/amd-mi350x-dgemm-times.png" alt="MI350X DGEMM end-to-end times from device-resident FP64 inputs to synchronized FP64 output at 8192 cubed. AWE MXFP6 took 14.87 ms (shift 0.27, encode 1.57, MXFP6 products and residue updates 11.73, CRT and synchronization 1.30 ms). rocBLAS took 20.70 ms. GEMMul8 INT8 took 12.18 ms. Sampled ULP errors (p95, maximum) were AWE MXFP6 (0, 0), rocBLAS (151, 214,787), GEMMul8 INT8 (0, 0)." width="700"></a>
 
 [Results, build and limits](Platforms/AMD/README.md)
 

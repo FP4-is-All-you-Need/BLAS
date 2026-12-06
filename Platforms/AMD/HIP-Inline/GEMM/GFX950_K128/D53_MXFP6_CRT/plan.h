@@ -3,7 +3,7 @@
 //   1. shifts: one power-of-two scale per row of A and per column of B (53-bit integer grid)
 //   2. encode: residues of every quantized input modulo the 19 moduli, as FP6 product planes
 //   3. products: one MXFP6 launch over 30 products in 4096/8192-element K segments; each tile
-//      keeps partial residues in registers until the last segment of each modulus
+//      keeps the partial residue of a modulus in its accumulators until the last segment
 //   4. CRT: every output is reconstructed from its 19 residues and rounded once to binary64
 // The result equals the exactly rounded dot product of the quantized inputs.
 #include "aiter_module.h"
@@ -27,18 +27,12 @@ class Dgemm8192 {
     static constexpr int m_ = rows, n_ = rows, k_ = rows, bits_ = table::max_bits;
     hipStream_t stream_;
     Module module_;
-    Memory sa_, sb_, invalid_, shift_max_, residues_, lut_, packed_lut_, table_a_, table_b_,
-        product_args_;
-    std::vector<std::unique_ptr<Memory>> planes_;
+    Memory sa_, sb_, invalid_, shift_max_, residues_, lut_, planes_a_, planes_b_, product_args_;
     std::array<ProductOperands, table::product_count> ha_{}, hb_{};
     hipEvent_t events_[5]{};
+    int encoder_blocks_ = 0;
     size_t bytes_ = 0;
 
-    Memory *keep(size_t bytes) {
-        planes_.push_back(std::make_unique<Memory>(bytes));
-        bytes_ += bytes;
-        return planes_.back().get();
-    }
     static void check_crt_coverage() {
         // The centred CRT result must hold any |C| <= K 2^(2 bits): require 2 K 2^(2 bits) < P.
         table::Big unit;
@@ -70,53 +64,46 @@ class Dgemm8192 {
         lut_ = Memory(sizeof(table::host_lut));
         hip_check(
             hipMemcpy(lut_.p, table::host_lut, sizeof(table::host_lut), hipMemcpyHostToDevice));
-        const auto packed = packed_lut::build();
-        packed_lut_ = Memory(packed.size() * 4);
-        hip_check(
-            hipMemcpy(packed_lut_.p, packed.data(), packed.size() * 4, hipMemcpyHostToDevice));
+        // All product planes of one side in one allocation (layout.h, plane_offset).
+        planes_a_ = Memory(side_plane_bytes);
+        planes_b_ = Memory(side_plane_bytes);
         bytes_ = size_t(m_ + n_) * 4 + 4 + size_t(m_) * 8 + size_t(table::form_count) * count * 2 +
-                 sizeof(table::host_lut) + packed.size() * 4;
-        const auto caps = segment_caps();
+                 sizeof(table::host_lut) + 2 * side_plane_bytes;
         for (unsigned pi = 0; pi < table::product_count; ++pi) {
-            const unsigned cap = caps[pi], segments = unsigned(k_) / cap;
+            const unsigned cap = segment_cap(pi), segments = unsigned(k_) / cap;
             ha_[pi].cap = hb_[pi].cap = cap;
             ha_[pi].segments = hb_[pi].segments = segments;
             for (unsigned s = 0; s < segments; ++s) {
-                ha_[pi].data[s] = keep(plane_words(cap) * 4)->as<uint32_t>();
-                hb_[pi].data[s] = keep(plane_words(cap) * 4)->as<uint32_t>();
+                const size_t at = plane_offset(pi) + s * plane_bytes(cap);
+                ha_[pi].data[s] = reinterpret_cast<uint32_t *>(planes_a_.as<uint8_t>() + at);
+                hb_[pi].data[s] = reinterpret_cast<uint32_t *>(planes_b_.as<uint8_t>() + at);
             }
         }
         for (const auto *side : {&ha_, &hb_}) {
             for (const auto &operand : *side) encode::prepare_prefetch(operand, stream_);
         }
         hip_check(hipStreamSynchronize(stream_));
-        table_a_ = Memory(sizeof(ha_));
-        table_b_ = Memory(sizeof(hb_));
-        hip_check(hipMemcpy(table_a_.p, ha_.data(), sizeof(ha_), hipMemcpyHostToDevice));
-        hip_check(hipMemcpy(table_b_.p, hb_.data(), sizeof(hb_), hipMemcpyHostToDevice));
-        bytes_ += sizeof(ha_) + sizeof(hb_);
+        // Persistent encoder grid: as many 1024-thread blocks as fit on all CUs at once.
+        hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &encoder_blocks_, reinterpret_cast<const void *>(&encode::encode_planes<false>), 1024,
+            0));
+        require(encoder_blocks_ > 0, "encoder occupancy");
+        encoder_blocks_ *= prop.multiProcessorCount;
         std::vector<ModuleArgs> records;
-        for (unsigned fi = 0; fi < table::form_count; ++fi) {
-            const auto f = table::host_forms[fi];
-            bool first = true;
-            for (unsigned pi = f.first; pi < f.first + f.count; ++pi) {
-                for (unsigned s = 0; s < ha_[pi].segments; ++s) {
-                    ModuleLaunch x{};
-                    x.residues = residues_.as<uint16_t>() + size_t(fi) * count;
-                    x.invalid = invalid_.as<int>();
-                    x.a = ha_[pi].data[s];
-                    x.b = hb_[pi].data[s];
-                    x.k = ha_[pi].cap;
-                    x.p = f.p;
-                    x.weight = table::host_products[pi].weight % f.p;
-                    x.accumulate = first ? 0u : 1u;
-                    first = false;
-                    const bool last = pi + 1 == f.first + f.count && s + 1 == ha_[pi].segments;
-                    records.push_back(Module::pack(x, last));
-                }
-            }
+        for (const ProductRecord &r : product_records()) {
+            ModuleLaunch x{};
+            x.residues = residues_.as<uint16_t>() + size_t(r.form) * count;
+            x.invalid = invalid_.as<int>();
+            x.a = ha_[r.product].data[r.segment];
+            x.b = hb_[r.product].data[r.segment];
+            x.k = ha_[r.product].cap;
+            x.p = r.p;
+            x.multiplier = r.multiplier;
+            x.accumulate = r.first ? 0u : 1u;
+            records.push_back(Module::pack(x, r.last_in_form));
         }
         records.back().at(440, 1u); // end of the product sequence
+        records.emplace_back();     // spare record, read but not run (aiter_module.h)
         const size_t record_bytes = records.size() * sizeof(ModuleArgs);
         product_args_ = Memory(record_bytes);
         hip_check(hipMemcpy(product_args_.p, records.data(), record_bytes, hipMemcpyHostToDevice));
@@ -152,6 +139,7 @@ class Dgemm8192 {
     unsigned launches() const {
         return 1;
     }
+    // Residue planes of the last call, one per form, laid out as in crt.h (load_residue).
     const uint16_t *residues() const {
         return residues_.as<uint16_t>();
     }
@@ -176,13 +164,13 @@ class Dgemm8192 {
         hip_check(hipGetLastError());
         hip_check(hipEventRecord(events_[1], stream_));
 
-        hipLaunchKernelGGL(encode::encode_tile<false>, dim3(m_ / 16, k_ / 64), dim3(256), 0,
-                           stream_, a, sa_.as<int>(), table_a_.as<ProductOperands>(), lda,
-                           invalid_.as<int>(), lut_.as<uint8_t>(), packed_lut_.as<uint32_t>());
+        hipLaunchKernelGGL(encode::encode_planes<false>, dim3(encoder_blocks_), dim3(1024), 0,
+                           stream_, a, sa_.as<int>(), planes_a_.as<uint32_t>(), lda,
+                           invalid_.as<int>(), lut_.as<uint8_t>());
         hip_check(hipGetLastError());
-        hipLaunchKernelGGL(encode::encode_tile<true>, dim3(n_ / 16, k_ / 64), dim3(256), 0,
-                           stream_, b, sb_.as<int>(), table_b_.as<ProductOperands>(), ldb,
-                           invalid_.as<int>(), lut_.as<uint8_t>(), packed_lut_.as<uint32_t>());
+        hipLaunchKernelGGL(encode::encode_planes<true>, dim3(encoder_blocks_), dim3(1024), 0,
+                           stream_, b, sb_.as<int>(), planes_b_.as<uint32_t>(), ldb,
+                           invalid_.as<int>(), lut_.as<uint8_t>());
         hip_check(hipGetLastError());
         hip_check(hipEventRecord(events_[2], stream_));
 

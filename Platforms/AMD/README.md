@@ -7,14 +7,21 @@ One engine: `HIP-Inline/GEMM/GFX950_K128/D53_MXFP6_CRT/` computes C = A B in FP6
 8192, column-major, alpha = 1, beta = 0) from exact integer products on the MXFP6 (E2M3) Matrix Cores
 of gfx950. Each input row of A and column of B is scaled to a 53-bit integer grid, encoded as residues
 modulo 19 moduli (30 FP6 product planes, [table](HIP-Inline/GEMM/GFX950_K128/D53_MXFP6_CRT/table_d53_k8192.h)),
-multiplied in one MXFP6 launch that holds partial residues in registers and writes each modulus once,
-and reconstructed with the Chinese remainder theorem (CRT) and one rounding to binary64. The output equals the exactly rounded
+multiplied in one MXFP6 kernel launch that holds partial residues in registers and writes each modulus once,
+and reconstructed with the Chinese remainder theorem (CRT) and one rounding to binary64. The output equals the correctly rounded
 dot product of the quantized inputs.
 
-The 19 moduli: 17, 19, 23, 25, 27, 29, 31, 32, 37, 41, 43, 47 and 49 need 1 FP6 product each, 121 needs
-2, and 1223, 1231, 1249, 1279 and 1283 need 3. The three-product moduli are chosen so that every FP6
-value of their products has magnitude 36 or less (E2M3 values times 8), which keeps K = 8192 in one
-K segment (see [the engine page](HIP-Inline/GEMM/GFX950_K128/D53_MXFP6_CRT/README.md)).
+<a href="../../Figures/amd-mi350x-fp6-moduli.svg"><img src="../../Figures/amd-mi350x-fp6-moduli.png" alt="The 19 moduli of the MI350X engine with their limb weights, planes and FP6 products" width="700"></a>
+
+In the figure, v is an entry of a plane, written as the E2M3 value times 8.
+
+<details><summary>Moduli as sets</summary>
+
+- 1 product: {17, 19, 23, 25, 27, 29, 31, 32, 37, 41, 43, 47, 49}
+- 2 products: {121}
+- 3 products: {1223, 1231, 1249, 1279, 1283}
+
+</details>
 
 ## Build and run
 
@@ -25,7 +32,7 @@ CMake 3.31.
 cmake -S . -B Build-MI350X -DAWE_BACKEND=MI350X
 cmake --build Build-MI350X --parallel 2
 ctest --test-dir Build-MI350X --output-on-failure          # CPU test of table, residues, CRT, rounding
-Build-MI350X/Bin/awe_mxfp6_check --full                    # GPU: exact samples, rocBLAS bound, inputs unchanged
+Build-MI350X/Bin/awe_mxfp6_check --full                    # GPU: exact samples, accuracy against rocBLAS, inputs not modified
 Build-MI350X/Bin/awe_mxfp6_bench --hipblaslt               # GPU: timings against rocBLAS and hipBLASLt
 ```
 
@@ -41,36 +48,40 @@ The kernel code object `Build-MI350X/Lib/awe_mxfp6_modular.co` is assembled from
 
 ## Measured result
 
-<a href="../../Figures/amd-mi350x-dgemm-times.png"><img src="../../Figures/amd-mi350x-dgemm-times.png" alt="MI350X DGEMM e2e times from device-resident FP64 inputs to synchronized FP64 output at 8192 cubed. AWE MXFP6 took 18.10 ms (shift 0.27, encode 4.00, MXFP6 products and residue updates 12.48, CRT and synchronization 1.35 ms). rocBLAS took 20.64 ms. GEMMul8 INT8 took 12.12 ms. Sampled ULP errors (p95, maximum) were AWE MXFP6 (0, 0), rocBLAS (151, 214,787), GEMMul8 INT8 (0, 0)." width="700"></a>
+<a href="../../Figures/amd-mi350x-dgemm-times.png"><img src="../../Figures/amd-mi350x-dgemm-times.png" alt="MI350X DGEMM end-to-end times from device-resident FP64 inputs to synchronized FP64 output at 8192 cubed. AWE MXFP6 took 14.87 ms (shift 0.27, encode 1.57, MXFP6 products and residue updates 11.73, CRT and synchronization 1.30 ms). rocBLAS took 20.70 ms. GEMMul8 INT8 took 12.18 ms. Sampled ULP errors (p95, maximum) were AWE MXFP6 (0, 0), rocBLAS (151, 214,787), GEMMul8 INT8 (0, 0)." width="700"></a>
 
-The e2e time covers the call from device-resident FP64 inputs to synchronized FP64 output.
-The figure shows medians for 8192³ with 2 s between calls. The same MI350X and inputs
+The end-to-end time covers the call from device-resident FP64 inputs to synchronized FP64 output.
+The figure shows medians for 8192³ with a 2 s gap between timed calls. The same MI350X and inputs
 were used for all methods. GEMMul8 was built separately and timed in the same runs as the other libraries.
 
-| Calls | Methods timed together | AWE (ms) | rocBLAS (ms) | GEMMul8 INT8 (ms) |
-|:---|:---|---:|---:|---:|
-| 2 s pause | AWE, rocBLAS | 18.08 | 20.64 | — |
-| back to back | AWE, rocBLAS | 16.70 | 18.99 | — |
-| 2 s pause | all | 18.10 | 20.64 | 12.12 |
-| back to back | all | 16.80 | 18.93 | 10.46 |
+<details><summary>All timings</summary>
 
-The all-method runs included hipBLASLt FP64 DGEMM. With a 2 s pause it took 19.10 ms. Its sampled p95 was 159 ULP against 151 for rocBLAS, so it did not qualify for the figure.
+| Gap between timed calls [s] | Libraries in the same run | AWE [ms] | rocBLAS [ms] | GEMMul8 INT8 [ms] |
+|:---|:---|---:|---:|---:|
+| 2 | AWE, rocBLAS | 14.89 | 20.73 | — |
+| 0 | AWE, rocBLAS | 12.69 | 18.92 | — |
+| 2 | AWE, rocBLAS, GEMMul8, hipBLASLt | 14.87 | 20.70 | 12.18 |
+| 0 | AWE, rocBLAS, GEMMul8, hipBLASLt | 12.85 | 18.90 | 10.47 |
+
+The runs with all four libraries included hipBLASLt FP64 DGEMM. With the 2 s gap it took 19.04 ms. Its sampled p95 was 159 ULP against 151 for rocBLAS, so it is not shown in the figure.
+
+</details>
 
 <details><summary>Conditions and checks</summary>
 
 One MI350X (gfx950), ROCm 7.2.0, rocBLAS 5.2.0, hipBLASLt 1.2 and GEMMul8 commit 5f3fae8
 (INT8, 15 moduli, fast mode). Uniform FP64 inputs on a 53-bit grid in [−1, 1), seed 20261021,
 M = N = K = 8192, α = 1, β = 0. The measurement driver extends `awe_mxfp6_bench` with a separately
-built GEMMul8, an optional pause and the reverse starting order. It synchronizes the stream before
-and after each call. Each run rotates method order through three warm-ups and eleven timed rounds.
-The figure and table pool 22 calls per method across the two opposite orders. The four AWE stages
-come from the two central calls after sorting AWE e2e times. The last stage includes reconstruction and
+built GEMMul8, an optional gap between calls and the reversed method order. It synchronizes the stream before
+and after each call. Each run calls the methods in turn: three warm-up rounds, then eleven timed rounds.
+The figure and table use 22 calls per method, 11 from each of the two method orders. The four AWE stages
+come from the two middle calls when the AWE end-to-end times are sorted. The last stage includes reconstruction and
 host synchronization.
 
 Using the correctly rounded dot products of the original inputs as the reference for 1,024 sampled outputs,
 a method passes if both it and rocBLAS have finite maximum errors and its 95th-percentile and maximum
 errors in units of the last place (ULP) are each no greater than the corresponding rocBLAS value. The exactness check
-compared all 67,108,864 AWE outputs to the exactly rounded dot of the quantized inputs for each of
+compared all 67,108,864 AWE outputs to the correctly rounded dot of the quantized inputs for each of
 the uniform, normal and wide-exponent distributions. `awe_mxfp6_check --full` also checks every
 uniform output against the quantization and rounding bound.
 
@@ -82,18 +93,18 @@ uniform output against the quantization and rounding bound.
 > Only M = N = K = 8192, FP64, column-major, no transpose, alpha = 1, beta = 0.
 
 > [!NOTE]
-> - About 5.7 GB of device memory per plan, in addition to A, B and C.
-> - Inputs with NaN or infinity are rejected (the call throws).
+> - About 5.7 GB of device memory per `Dgemm8192` object, in addition to A, B and C.
+> - The call throws an exception if an input contains NaN or infinity.
 > - A value 2^-e times the largest of its row of A or column of B keeps about 53 - e significant bits.
 > - Uniform and normal inputs met the sampled ULP criterion. With wide-exponent inputs the
 >   1,024 sampled errors against the original dot products had p95 248,975 and maximum 42,995,406 ULP
 >   for AWE, versus 70 and 4,166 for rocBLAS. All 67,108,864 AWE outputs still matched the
->   exactly rounded dot products of the quantized inputs.
-> - Separate builds with the 29-product table at K = 4096 ran back to back. 4096 × 4096 × 4096 took 3.04 ms against 2.44 ms for rocBLAS. 8192 × 8192 × 4096 took 9.95 ms against 9.41 ms for rocBLAS.
+>   correctly rounded dot products of the quantized inputs.
+> - Separate builds with the 29-product table at K = 4096 were timed with no gap between calls. 4096 × 4096 × 4096 took 3.04 ms against 2.44 ms for rocBLAS. 8192 × 8192 × 4096 took 9.95 ms against 9.41 ms for rocBLAS.
 
 <details><summary>Details</summary>
 
-- The operand layout, the segment schedule and the kernel grid are written for the 8192 shape. The
+- The operand layout, the split of K into segments and the kernel grid are written for the 8192 shape. The
   modulus set is exact for K <= 8192 at 53 bits.
 - The plan allocates 5.67 GB, including 2.55 GB for the residue planes.
 - Each row of A and column of B shares one power-of-two scale.
