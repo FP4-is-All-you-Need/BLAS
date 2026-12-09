@@ -62,12 +62,12 @@ dataset was not regenerated during release preparation.
 ## AMD MI350X measurement
 
 The [MI350X measurement and accuracy checks](../Platforms/AMD/README.md#measured-result) use
-8192³, uniform 53-bit inputs and one MI350X with ROCm 7.2.0. The e2e timer covers the call from device-resident FP64
-inputs to synchronized FP64 output. With 2 s between calls, the medians
-were 14.87 ms for AWE, 20.70 ms for rocBLAS 5.2.0 DGEMM and 12.18 ms for GEMMul8 INT8
-(commit 5f3fae8, 15 moduli, fast mode). Each median uses both method orders in the same session.
+8192³, uniform inputs on a 53-bit grid and one MI350X with ROCm 7.2.0. The end-to-end timer covers the call
+from device-resident FP64 inputs to synchronized FP64 output. The medians of twelve 1 s windows were
+12.14 ms for AWE, 18.92 ms for rocBLAS 5.2.0 DGEMM, 17.04 ms for hipBLASLt 1.2 DGEMM and 10.58 ms for
+GEMMul8 3.5.7 INT8 (15 moduli, fast mode), with the methods called in turn in the same run.
 
-The separate [FP32-output MXFP6 throughput figure](../Figures/amd-mi350x-mxfp6-gemm.png) uses AITER commit 22c7cb4, Composable Kernel commit 1439bc4
+The separate [MXFP6 throughput figure](../Figures/amd-mi350x-mxfp6-gemm.png) uses AITER commit 22c7cb4, Composable Kernel commit 1439bc4
 and hipBLASLt 1.2. The rocBLAS and hipBLASLt FP64 DGEMM kernels use FP64 Matrix Cores
 (`v_mfma_f64_16x16x4_f64` in the code objects). In a separate 64-algorithm hipBLASLt sweep, the
 sampled 95th-percentile FP64 error ranged from 154 to 166 ULP, against 151 for rocBLAS. In those

@@ -1,6 +1,7 @@
 #pragma once
 // Round a multi-word magnitude times 2^e to the nearest binary64 (ties to even), including the
-// subnormal range and overflow to infinity. Works word by word so no intermediate FP64 rounding occurs.
+// subnormal range and overflow to infinity. Works word by word, so no intermediate FP64 rounding
+// occurs.
 #include "wide_integer.h"
 #include <cstdint>
 #include <cstring>

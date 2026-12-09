@@ -1,6 +1,6 @@
 #pragma once
-// Unsigned multi-word integers for the CRT: the 19-modulus product needs 121 bits, so 4 words hold it
-// and 5 words hold the sum form used by the reconstruction kernel.
+// Unsigned multi-word integers (32-bit words) for the CRT: the modulus product of a set of forms
+// (at most 188 bits, 6 words) and the sum form of the reconstruction, one word wider (crt.h).
 #include "common.h"
 #include <cstdint>
 #include <cstring>

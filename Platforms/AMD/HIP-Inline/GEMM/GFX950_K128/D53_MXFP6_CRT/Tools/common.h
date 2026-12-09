@@ -1,320 +1,53 @@
 #pragma once
-// Host helpers shared by the test and the benchmark: input generation, exact references, ULP metrics.
-#include "../quantize.h"
+// Host helpers shared by the check and the benchmark: rocBLAS, options, deterministic inputs,
+// reading matrices from files, ULP distances.
+#include "../common.h"
+#include <rocblas/rocblas.h>
 #include <algorithm>
-#include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <functional>
-#include <iostream>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
-namespace awe_mxfp6 {
-namespace host {
+namespace awe_mxfp6::host {
 
-// Exact accumulator of binary64 products on a fixed 4352-bit grid (independent of the GPU path).
-struct ExactDot {
-    static constexpr int Words = 68, Base = -2148;
-    using Big = std::array<uint64_t, Words>;
-    Big positive{}, negative{};
-    static uint64_t bits(double x) {
-        uint64_t b;
-        std::memcpy(&b, &x, 8);
-        return b;
+inline void rocblas_check(rocblas_status s) {
+    if (s != rocblas_status_success) {
+        throw std::runtime_error("rocBLAS failure");
     }
-    static void add_word(Big &a, int index, uint64_t v) {
-        while (v) {
-            if (index >= Words) {
-                throw std::runtime_error("reference overflow");
-            }
-            const uint64_t before = a[index];
-            a[index] += v;
-            v = a[index] < before;
-            ++index;
-        }
+}
+
+// rocBLAS DGEMM C = A B, column-major, on one stream.
+struct Rocblas {
+    rocblas_handle h{};
+    explicit Rocblas(hipStream_t stream) {
+        rocblas_check(rocblas_create_handle(&h));
+        rocblas_check(rocblas_set_stream(h, stream));
+        rocblas_check(rocblas_set_pointer_mode(h, rocblas_pointer_mode_host));
     }
-    void add(double a, double b) {
-        const uint64_t aa = bits(a), bb = bits(b);
-        const unsigned ea = (aa >> 52) & 2047, eb = (bb >> 52) & 2047;
-        if (ea == 2047 || eb == 2047) {
-            throw std::runtime_error("nonfinite exact-dot input");
-        }
-        const uint64_t ma = (aa & 0xfffffffffffffull) | (ea ? 1ull << 52 : 0);
-        const uint64_t mb = (bb & 0xfffffffffffffull) | (eb ? 1ull << 52 : 0);
-        const unsigned __int128 product = static_cast<unsigned __int128>(ma) * mb;
-        const int exponent = (ea ? int(ea) - 1075 : -1074) + (eb ? int(eb) - 1075 : -1074);
-        const int shift = exponent - Base, index = shift / 64, bit = shift % 64;
-        Big &sum = ((aa ^ bb) >> 63) ? negative : positive;
-        for (int j = 0; j < 2; ++j) {
-            const uint64_t word = uint64_t(product >> (64 * j));
-            add_word(sum, index + j, word << bit);
-            if (bit) {
-                add_word(sum, index + j + 1, word >> (64 - bit));
-            }
-        }
+    ~Rocblas() {
+        (void)rocblas_destroy_handle(h);
     }
-    static bool get(const Big &a, int bit) {
-        return bit >= 0 && bit < Words * 64 && ((a[bit / 64] >> (bit % 64)) & 1);
-    }
-    uint64_t rounded_bits() const {
-        int cmp = 0;
-        for (int i = Words - 1; i >= 0; --i) {
-            if (positive[i] != negative[i]) {
-                cmp = positive[i] > negative[i] ? 1 : -1;
-                break;
-            }
-        }
-        if (!cmp) {
-            return 0;
-        }
-        const Big &large = cmp > 0 ? positive : negative, &small = cmp > 0 ? negative : positive;
-        Big a{};
-        uint64_t borrow = 0;
-        for (int i = 0; i < Words; ++i) {
-            const unsigned __int128 rhs = static_cast<unsigned __int128>(small[i]) + borrow;
-            a[i] = uint64_t(static_cast<unsigned __int128>(large[i]) - rhs);
-            borrow = static_cast<unsigned __int128>(large[i]) < rhs;
-        }
-        int top = Words * 64 - 1;
-        while (top >= 0 && !get(a, top)) {
-            --top;
-        }
-        int e = top + Base;
-        const int shift = e >= -1022 ? top - 52 : -1074 - Base;
-        uint64_t sig = 0;
-        for (int i = 0; i < 54; ++i) {
-            if (get(a, i + shift)) {
-                sig |= uint64_t(1) << i;
-            }
-        }
-        const bool guard = get(a, shift - 1);
-        bool sticky = false;
-        const int full = (shift - 1) / 64;
-        for (int i = 0; i < full; ++i) {
-            sticky |= a[i] != 0;
-        }
-        for (int i = full * 64; i < shift - 1; ++i) {
-            sticky |= get(a, i);
-        }
-        if (guard && (sticky || (sig & 1))) {
-            ++sig;
-        }
-        const uint64_t sign = cmp < 0 ? 1ull << 63 : 0;
-        if (e < -1022) {
-            return sign | sig;
-        }
-        if (sig == 1ull << 53) {
-            sig >>= 1;
-            ++e;
-        }
-        if (e > 1023) {
-            return sign | 0x7ff0000000000000ull;
-        }
-        return sign | (uint64_t(e + 1023) << 52) | (sig & 0xfffffffffffffull);
-    }
-    double rounded() const {
-        const uint64_t b = rounded_bits();
-        double v;
-        std::memcpy(&v, &b, 8);
-        return v;
+    Rocblas(const Rocblas &) = delete;
+    Rocblas &operator=(const Rocblas &) = delete;
+    void dgemm(int m, int n, int k, const double *a, int lda, const double *b, int ldb, double *c,
+               int ldc, bool accumulate = false) const {
+        const double one = 1, zero = 0;
+        rocblas_check(rocblas_dgemm(h, rocblas_operation_none, rocblas_operation_none, m, n, k,
+                                    &one, a, lda, b, ldb, accumulate ? &one : &zero, c, ldc));
     }
 };
-
-// RNE(x 2^shift) 2^-shift as binary64: the value the engine multiplies.
-inline double quantized_restored(double x, int shift) {
-    const uint64_t raw = ExactDot::bits(x);
-    const unsigned encoded = unsigned((raw >> 52) & 2047);
-    if (encoded == 2047) {
-        throw std::invalid_argument("quantization requires finite binary64 input");
-    }
-    uint64_t mantissa = raw & 0xfffffffffffffull;
-    if (encoded) {
-        mantissa |= uint64_t(1) << 52;
-    }
-    if (!mantissa) {
-        return x;
-    }
-    const int exponent = encoded ? int(encoded) - 1075 : -1074;
-    const int64_t h = int64_t(exponent) + shift;
-    if (h >= 0) {
-        return x;
-    }
-    uint64_t integer = 0;
-    const int64_t distance = -h;
-    if (distance < 54) {
-        const unsigned d = unsigned(distance);
-        integer = mantissa >> d;
-        const uint64_t tail = mantissa & ((uint64_t(1) << d) - 1), midpoint = uint64_t(1)
-                                                                              << (d - 1);
-        if (tail > midpoint || (tail == midpoint && (integer & 1))) {
-            ++integer;
-        }
-    }
-    if (!integer) {
-        return std::copysign(0.0, x);
-    }
-    const double restored = std::ldexp(double(integer), -shift);
-    if (!std::isfinite(restored)) {
-        throw std::overflow_error("restored quantized value overflows binary64");
-    }
-    return std::copysign(restored, x);
-}
-
-// Same shift rule as the device: (bits - 1) - exponent of the largest magnitude, 0 for an all-zero line.
-inline int shift_of(double largest, int bits) {
-    return largest ? bits - 1 - std::ilogb(largest) : 0;
-}
-
-struct Fixture {
-    int m, n, k;
-    std::vector<double> a, b; // column-major, lda = m, ldb = k
-    std::vector<int> sa, sb;
-};
-
-// Deterministic inputs: uniform in [-1, 1), standard normal, or "wide" = (u - 0.5) exp(4 z).
-inline Fixture make_fixture(int m, int n, int k, const std::string &distribution, uint64_t seed,
-                            int bits) {
-    Fixture f{m,
-              n,
-              k,
-              std::vector<double>(size_t(m) * k),
-              std::vector<double>(size_t(n) * k),
-              std::vector<int>(m),
-              std::vector<int>(n)};
-    std::mt19937_64 rng(seed);
-    std::normal_distribution<double> normal(0, 1);
-    auto uniform = [&]() { return double(rng() >> 11) * 0x1p-53; };
-    auto value = [&]() {
-        double x;
-        if (distribution == "uniform") {
-            x = 2 * uniform() - 1;
-        } else if (distribution == "normal") {
-            x = normal(rng);
-        } else if (distribution == "wide") {
-            x = (uniform() - .5) * std::exp(4 * normal(rng));
-        } else {
-            throw std::invalid_argument("distribution: uniform, normal or wide");
-        }
-        if (!std::isfinite(x)) {
-            throw std::runtime_error("nonfinite fixture value");
-        }
-        return x;
-    };
-    for (auto &x : f.a) {
-        x = value();
-    }
-    for (auto &x : f.b) {
-        x = value();
-    }
-    for (int r = 0; r < m; ++r) {
-        double mx = 0;
-        for (int t = 0; t < k; ++t) {
-            mx = std::max(mx, std::abs(f.a[size_t(t) * m + r]));
-        }
-        f.sa[r] = shift_of(mx, bits);
-    }
-    for (int c = 0; c < n; ++c) {
-        double mx = 0;
-        for (int t = 0; t < k; ++t) {
-            mx = std::max(mx, std::abs(f.b[size_t(c) * k + t]));
-        }
-        f.sb[c] = shift_of(mx, bits);
-    }
-    return f;
-}
-
-struct Sample {
-    uint64_t index;   // column-major index into C
-    double original;  // exact dot of the original inputs, rounded to binary64
-    double quantized; // exact dot of the quantized inputs, rounded to binary64
-};
-
-// rows x cols samples on an evenly spaced grid (32 x 32 = 1,024 for the accuracy criterion).
-inline std::vector<Sample> sampled_references(const Fixture &f, int rows, int cols) {
-    std::vector<Sample> refs;
-    rows = std::min(rows, f.m);
-    cols = std::min(cols, f.n);
-    for (int j = 0; j < cols; ++j) {
-        for (int i = 0; i < rows; ++i) {
-            const int r = rows == 1 ? 0 : i * (f.m - 1) / (rows - 1),
-                      c = cols == 1 ? 0 : j * (f.n - 1) / (cols - 1);
-            ExactDot original, quantized;
-            for (int t = 0; t < f.k; ++t) {
-                const double x = f.a[size_t(t) * f.m + r], y = f.b[size_t(c) * f.k + t];
-                original.add(x, y);
-                quantized.add(quantized_restored(x, f.sa[r]), quantized_restored(y, f.sb[c]));
-            }
-            refs.push_back({uint64_t(c) * f.m + r, original.rounded(), quantized.rounded()});
-        }
-    }
-    return refs;
-}
-
-struct Metrics {
-    double ulp_p95 = 0, ulp_max = 0;
-};
-
-inline double p95(std::vector<double> x) {
-    std::sort(x.begin(), x.end());
-    return x.at(size_t(std::ceil(.95 * x.size())) - 1);
-}
-
-// ULP of each sample in the binade of the exact reference.
-inline Metrics metrics(const std::vector<double> &got, const std::vector<Sample> &refs) {
-    std::vector<double> u;
-    for (size_t i = 0; i < refs.size(); ++i) {
-        const double ref = refs[i].original, x = got[i];
-        double ulp = INFINITY;
-        if (std::isfinite(x) && std::isfinite(ref)) {
-            const long double diff = std::abs((long double)x - ref);
-            const double mag = std::abs(ref), next = std::nextafter(mag, INFINITY);
-            const long double spacing = std::isfinite(next)
-                                            ? (long double)next - mag
-                                            : (long double)mag - std::nextafter(mag, 0.0);
-            ulp = double(diff / spacing);
-        }
-        u.push_back(ulp);
-    }
-    return {p95(u), *std::max_element(u.begin(), u.end())};
-}
-
-// Accuracy criterion of the measurements: p95 and maximum sampled ULP no worse than native rocBLAS.
-inline bool qualified(const Metrics &a, const Metrics &native) {
-    return std::isfinite(a.ulp_max) && std::isfinite(native.ulp_max) &&
-           a.ulp_p95 <= native.ulp_p95 && a.ulp_max <= native.ulp_max;
-}
 
 inline uint64_t bits(double x) {
     uint64_t r;
     std::memcpy(&r, &x, 8);
     return r;
-}
-
-inline void number(double x) {
-    if (std::isfinite(x)) {
-        std::cout << x;
-    } else {
-        std::cout << "null";
-    }
-}
-
-inline double median(std::vector<double> x) {
-    std::sort(x.begin(), x.end());
-    return x.at(x.size() / 2);
-}
-
-inline bool has_flag(int argc, char **argv, const std::string &flag) {
-    for (int i = 1; i < argc; ++i) {
-        if (argv[i] == flag) {
-            return true;
-        }
-    }
-    return false;
 }
 
 inline std::string option(int argc, char **argv, const std::string &flag,
@@ -327,5 +60,132 @@ inline std::string option(int argc, char **argv, const std::string &flag,
     return fallback;
 }
 
-} // namespace host
-} // namespace awe_mxfp6
+inline std::vector<std::string> split(const std::string &s, char separator) {
+    std::vector<std::string> out;
+    std::stringstream in(s);
+    std::string item;
+    while (std::getline(in, item, separator)) {
+        if (!item.empty()) {
+            out.push_back(item);
+        }
+    }
+    return out;
+}
+
+// Median; the mean of the two middle values for an even count.
+inline double median(std::vector<double> v) {
+    require(!v.empty(), "median of no values");
+    std::sort(v.begin(), v.end());
+    return v.size() % 2 ? v[v.size() / 2] : 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]);
+}
+
+// n x n binary64 matrix, column-major, from a raw file.
+inline std::vector<double> read_matrix(const std::string &path, int n) {
+    std::vector<double> v(size_t(n) * n);
+    std::ifstream in(path, std::ios::binary);
+    if (!in.read(reinterpret_cast<char *>(v.data()), std::streamsize(v.size() * 8))) {
+        throw std::runtime_error("cannot read " + path);
+    }
+    return v;
+}
+
+// Deterministic n x n inputs A and B (column-major). Column j of A and of B uses its own
+// generator, so the values do not depend on the thread count.
+//   uniform: multiples of 2^-52 in [-1, 1) (53-bit values);
+//   normal:  standard normal;
+//   phi4:    (u - 1/2) exp(4 z), magnitudes over many binades;
+//   edge:    exponents drifting along K, subnormal rows, zero rows and columns, signed zeros, powers
+//            of two and halfway values;
+//   pad:     300 x 5000 times 5000 x 200 inside zero padding.
+inline void make_inputs(const std::string &kind, int n, uint64_t seed, std::vector<double> &a,
+                        std::vector<double> &b) {
+    require(kind == "uniform" || kind == "normal" || kind == "phi4" || kind == "edge" ||
+                kind == "pad",
+            "input kind: uniform, normal, phi4, edge or pad");
+    a.assign(size_t(n) * n, 0.0);
+    b.assign(size_t(n) * n, 0.0);
+#pragma omp parallel for
+    for (int col = 0; col < n; ++col) {
+        std::mt19937_64 rng(seed * 0x9e3779b97f4a7c15ull + uint64_t(col) * 0x2545f4914f6cdd1dull +
+                            kind.size());
+        std::uniform_real_distribution<double> u(0, 1);
+        std::normal_distribution<double> z(0, 1);
+        for (int row = 0; row < n; ++row) {
+            // A: (row, k = col); B: (k = row, col)
+            double x = 0, y = 0;
+            if (kind == "uniform") { // multiples of 2^-52 in [-1, 1)
+                x = 2 * (double(rng() >> 11) * 0x1p-53) - 1;
+                y = 2 * (double(rng() >> 11) * 0x1p-53) - 1;
+            } else if (kind == "normal") {
+                x = z(rng);
+                y = z(rng);
+            } else if (kind == "phi4") {
+                x = (u(rng) - 0.5) * std::exp(4 * z(rng));
+                y = (u(rng) - 0.5) * std::exp(4 * z(rng));
+            } else if (kind == "edge") {
+                const int ea = (row % 97) * 7 - 300 + (col / 512) * (row % 5);
+                const int eb = (col % 89) * 5 - 200;
+                x = std::ldexp(u(rng) - 0.5, ea + int(z(rng) * 6));
+                y = std::ldexp(u(rng) - 0.5, eb + int(z(rng) * 6));
+                if (row % 1024 == 5) {
+                    x = std::ldexp(u(rng) - 0.5, -1060); // subnormal row of A
+                }
+                if (row % 1024 == 9) {
+                    x = 0; // zero row of A
+                }
+                if (col % 1024 == 7) {
+                    y = (row % 2) ? -0.0 : 0.0; // zero column of B
+                }
+                if (row % 1024 == 11) {
+                    x = std::ldexp(1.0 + double(col % 3) * 0x1p-52, (col % 64) - 32);
+                }
+                if (col % 1024 == 13) {
+                    y = (row % 4 == 0) ? std::ldexp(3.0, 40) : std::ldexp(u(rng) - 0.5, -20);
+                }
+                if (u(rng) < 0.01) {
+                    x = -0.0;
+                }
+            } else {
+                x = (row < 300 && col < 5000) ? (u(rng) - 0.5) * std::exp(2 * z(rng)) : 0.0;
+                y = (row < 5000 && col < 200) ? (u(rng) - 0.5) * std::exp(2 * z(rng)) : 0.0;
+            }
+            a[size_t(col) * n + row] = x;
+            b[size_t(col) * n + row] = y;
+        }
+    }
+}
+
+struct Score {
+    size_t equal = 0, nonfinite = 0;
+    uint64_t max = 0, p95 = 0;
+};
+
+// ULP error in units of the spacing of binary64 values in the binade of the reference r:
+// |c - r| / 2^(max(e, -1022) - 52), r = m 2^e with 1 <= |m| < 2. The difference is formed in long
+// double. Bit-equal outputs, the largest and the 95th-percentile error (rounded up to an integer).
+inline Score score_spacing(const std::vector<double> &c, const std::vector<double> &r) {
+    require(c.size() == r.size() && !c.empty(), "score sizes");
+    std::vector<uint64_t> e(c.size());
+    size_t equal = 0, nonfinite = 0;
+    uint64_t mx = 0;
+#pragma omp parallel for reduction(+ : equal, nonfinite) reduction(max : mx)
+    for (size_t i = 0; i < c.size(); ++i) {
+        const bool finite = std::isfinite(c[i]) && std::isfinite(r[i]);
+        uint64_t u = ~uint64_t(0);
+        if (finite) {
+            const int exponent = r[i] == 0 ? -1022 : std::max(std::ilogb(r[i]), -1022);
+            const long double d = std::fabs((long double)c[i] - (long double)r[i]);
+            const long double units = std::ceil(std::ldexp(d, 52 - exponent));
+            u = units >= 1.8e19L ? ~uint64_t(0) : uint64_t(units);
+        }
+        e[i] = u;
+        equal += bits(c[i]) == bits(r[i]);
+        nonfinite += !finite;
+        mx = std::max(mx, e[i]);
+    }
+    const size_t rank = (c.size() * 95 + 99) / 100; // 1-based
+    std::nth_element(e.begin(), e.begin() + (rank - 1), e.end());
+    return {equal, nonfinite, mx, e[rank - 1]};
+}
+
+} // namespace awe_mxfp6::host

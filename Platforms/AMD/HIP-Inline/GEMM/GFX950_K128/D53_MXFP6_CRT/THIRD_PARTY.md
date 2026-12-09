@@ -1,6 +1,6 @@
 # Third-party code in this directory
 
-## AITER (MIT): `AITER/base/` and the generated `AITER/modular.s` with its two `.bin` files
+## AITER (MIT): `AITER/base/` and the product kernel generated from it
 
 `AITER/base/modular.s`, `AITER/base/modular_descriptor.bin` and `AITER/base/modular_note.bin` hold
 the MXFP6 GEMM kernel `f6gemm_awe_modular_v1` of AWE release v1.1.0, unchanged. It is derived from
@@ -27,15 +27,15 @@ Changes in `AITER/base/` to the original kernel:
   (bytes 384 to 439). Any invalid lane sets the error flag in device memory with one atomic OR.
 - Apart from the branch above, every instruction before the start of the epilogue is the original one.
 
-`AITER/modular.s`, `AITER/modular_descriptor.bin` and `AITER/modular_note.bin` are generated from
-`AITER/base/` by `AITER/generate.py` and assembled by the build. The generated kernel is
-`f6gemm_awe_modular_v3`. Lines derived from an instruction of the AITER code object keep its
+The build writes `modular.s`, `modular_descriptor.bin` and `modular_note.bin` from `AITER/base/`
+with `Tools/make_product_kernel.py` and assembles them. The generated kernel keeps the name
+`f6gemm_awe_modular_v1`. Lines derived from an instruction of the AITER code object keep its
 `// original PC` comment; their register operands may differ. Changes made by the script:
 
 - The E8M0 scale loads are removed; every MXFP6 instruction receives the constant scale 130, and
   the main loop stages three 48 KiB operand tiles in local data share (LDS).
 - The kernel walks an array of 448-byte argument records, one per K segment of a product, in one
-  launch. Each workgroup runs all records of one modulus on its 256 × 256 tile and on the three
+  launch. Each workgroup runs all records of one modulus of the chosen set on its 256 × 256 tile and on the three
   tiles 8, 16 and 24 tile rows below (grid 32 × 8), then the next modulus.
 - The K loop uses two sets of operand registers: the matrix fused multiply-add instructions (MFMAs)
   of one step read one set while the LDS reads of the next stage fill the other. The MFMAs keep

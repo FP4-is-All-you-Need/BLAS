@@ -1,6 +1,6 @@
 #pragma once
-// Shared definitions for the MXFP6 DGEMM engine. Headers that also run on the host (table checks,
-// quantization, CRT) mark their functions with AWE_MXFP6_HD so the CPU test can call the same code.
+// Shared definitions for the MXFP6 DGEMM engine. Functions that also run on the host (table
+// arithmetic, layout, rounding) are marked AWE_MXFP6_HD.
 #include <cstdint>
 #include <stdexcept>
 #include <string>
